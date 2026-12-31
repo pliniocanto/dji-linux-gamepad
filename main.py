@@ -11,13 +11,9 @@ from duml import (
     calc_pkt55_hdr_checksum,
 )
 
-parser = argparse.ArgumentParser()
-parser.add_argument(
-    "-p", "--port", default="/dev/ttyACM0"
-)
-args = parser.parse_args()
-
 buffer = bytearray()
+TIMEOUT_SECONDS = 1.0
+
 
 def read_packets(port):
     buffer.extend(port.read(port.in_waiting or 1))
@@ -48,9 +44,11 @@ def read_packets(port):
         if calc_checksum(packet, length - 2) == crc:
             yield packet
 
+
 def normalize(value):
     value = round((value - 1024) * 32767 / 660)
     return max(-32767, min(32767, value))
+
 
 def axis(packet, offset):
     return normalize(
@@ -58,6 +56,7 @@ def axis(packet, offset):
             packet[offset:offset + 2], "little"
         )
     )
+
 
 axis_info = AbsInfo(
     value=0,
@@ -89,96 +88,124 @@ capabilities = {
     ],
 }
 
-try:
-    with serial.Serial(
-        args.port,
-        115200,
-        timeout=0.005,
-        exclusive=True
-    ) as port, UInput(
-        capabilities,
-        name="DJI RC-Nx Virtual Gamepad",
-        bustype=e.BUS_USB,
-        vendor=0x2ca3,
-        product=0x1020
-    ) as gamepad:
 
-        print(f"Controle conectado: {port.name}")
-        print(f"Gamepad criado: {gamepad.device.path}")
+def apply_axis_state(gamepad, packet):
+    rh = axis(packet, 13)
+    rv = axis(packet, 16)
+    lv = axis(packet, 19)
+    lh = axis(packet, 22)
+    cam = axis(packet, 25)
 
-        port.reset_input_buffer()
+    gamepad.write(e.EV_ABS, e.ABS_X, lh)
+    gamepad.write(e.EV_ABS, e.ABS_Y, -lv)
+    gamepad.write(e.EV_ABS, e.ABS_RX, rh)
+    gamepad.write(e.EV_ABS, e.ABS_RY, -rv)
 
-        send_duml(
-            port, 0x0a, 0x06,
-            0x40, 0x06, 0x24,
-            bytes([0x01])
-        )
+    gamepad.write(
+        e.EV_KEY, e.BTN_NORTH,
+        int(cam > 30000)
+    )
+    gamepad.write(
+        e.EV_KEY, e.BTN_EAST,
+        int(cam < -30000)
+    )
 
-        print("Gamepad ativo. Ctrl+C para sair.")
+    gamepad.syn()
 
-        next_poll = 0
-        last_valid = time.monotonic()
-        last_print = 0
 
-        while True:
-            now = time.monotonic()
+def reset_outputs(gamepad):
+    for code in axes:
+        gamepad.write(e.EV_ABS, code, 0)
 
-            if now >= next_poll:
-                send_duml(
-                    port, 0x0a, 0x06,
-                    0x40, 0x06, 0x01
-                )
-                next_poll = now + 0.02
+    gamepad.write(e.EV_KEY, e.BTN_NORTH, 0)
+    gamepad.write(e.EV_KEY, e.BTN_EAST, 0)
+    gamepad.syn()
 
-            for packet in read_packets(port):
-                if len(packet) != 38:
-                    continue
 
-                if packet[9:11] != b"\x06\x01":
-                    continue
+def is_timed_out(last_valid, now, timeout=TIMEOUT_SECONDS):
+    return now - last_valid > timeout
 
-                rh = axis(packet, 13)
-                rv = axis(packet, 16)
-                lv = axis(packet, 19)
-                lh = axis(packet, 22)
-                cam = axis(packet, 25)
 
-                gamepad.write(e.EV_ABS, e.ABS_X, lh)
-                gamepad.write(e.EV_ABS, e.ABS_Y, -lv)
-                gamepad.write(e.EV_ABS, e.ABS_RX, rh)
-                gamepad.write(e.EV_ABS, e.ABS_RY, -rv)
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "-p", "--port", default="/dev/ttyACM0"
+    )
+    args = parser.parse_args(argv)
 
-                gamepad.write(
-                    e.EV_KEY, e.BTN_NORTH,
-                    int(cam > 30000)
-                )
-                gamepad.write(
-                    e.EV_KEY, e.BTN_EAST,
-                    int(cam < -30000)
-                )
+    try:
+        with serial.Serial(
+            args.port,
+            115200,
+            timeout=0.005,
+            exclusive=True
+        ) as port, UInput(
+            capabilities,
+            name="DJI RC-Nx Virtual Gamepad",
+            bustype=e.BUS_USB,
+            vendor=0x2ca3,
+            product=0x1020
+        ) as gamepad:
 
-                gamepad.syn()
-                last_valid = time.monotonic()
+            print(f"Controle conectado: {port.name}")
+            print(f"Gamepad criado: {gamepad.device.path}")
 
-                if now - last_print >= 0.1:
-                    print(
-                        f"\rLH={lh:6d} LV={lv:6d} "
-                        f"RH={rh:6d} RV={rv:6d}",
-                        end="",
-                        flush=True
+            port.reset_input_buffer()
+
+            send_duml(
+                port, 0x0a, 0x06,
+                0x40, 0x06, 0x24,
+                bytes([0x01])
+            )
+
+            print("Gamepad ativo. Ctrl+C para sair.")
+
+            next_poll = 0
+            last_valid = time.monotonic()
+            last_print = 0
+
+            while True:
+                now = time.monotonic()
+
+                if now >= next_poll:
+                    send_duml(
+                        port, 0x0a, 0x06,
+                        0x40, 0x06, 0x01
                     )
-                    last_print = now
+                    next_poll = now + 0.02
 
-            if time.monotonic() - last_valid > 1:
-                for code in axes:
-                    gamepad.write(e.EV_ABS, code, 0)
+                for packet in read_packets(port):
+                    if len(packet) != 38:
+                        continue
 
-                gamepad.write(e.EV_KEY, e.BTN_NORTH, 0)
-                gamepad.write(e.EV_KEY, e.BTN_EAST, 0)
-                gamepad.syn()
+                    if packet[9:11] != b"\x06\x01":
+                        continue
 
-except KeyboardInterrupt:
-    print("\nGamepad encerrado.")
+                    apply_axis_state(gamepad, packet)
+                    last_valid = time.monotonic()
 
-except (OSError, serial.SerialException) as error:
-    print(f"\nErro: {error}")
+                    if now - last_print >= 0.1:
+                        lh = axis(packet, 22)
+                        lv = axis(packet, 19)
+                        rh = axis(packet, 13)
+                        rv = axis(packet, 16)
+                        print(
+                            f"\rLH={lh:6d} LV={lv:6d} "
+                            f"RH={rh:6d} RV={rv:6d}",
+                            end="",
+                            flush=True
+                        )
+                        last_print = now
+
+                if is_timed_out(last_valid, time.monotonic()):
+                    reset_outputs(gamepad)
+
+    except KeyboardInterrupt:
+        print("\nGamepad encerrado.")
+
+    except (OSError, serial.SerialException) as error:
+        print(f"\nErro: {error}")
+
+
+if __name__ == "__main__":
+    main()
